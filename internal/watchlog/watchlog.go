@@ -2,6 +2,7 @@ package watchlog
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -68,6 +69,20 @@ func (l Logger) ActionResult(action string, compose string, service string, stat
 	}
 	if reason != "" {
 		attrs = append(attrs, "reason", reason)
+	}
+	attrs = appendError(attrs, err)
+	l.event("action-result", attrs...)
+}
+
+func (l Logger) PullRetry(compose string, service string, retry int, retries int, delay string, err error) {
+	attrs := []any{
+		"operation", "pull",
+		"compose", compose,
+		"service", service,
+		"status", "retrying",
+		"reason", "registry-rate-limited",
+		"retry", fmt.Sprintf("%d/%d", retry, retries),
+		"retry_in", delay,
 	}
 	attrs = appendError(attrs, err)
 	l.event("action-result", attrs...)

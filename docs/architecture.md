@@ -132,6 +132,8 @@ The core is one update pass:
 15. process the deferred Watchlet self-update last by handing its recreate to a self-update helper, because recreating Watchlet stops the updater
 16. report one concise overall summary when the pass is not interrupted by the self-update helper stopping the old Watchlet
 
+A pull the registry refuses with its `toomanyrequests` rate-limit error is retried up to three times, after 5, 15, and 45 seconds, before it counts as `pull-failed`. Each retry is logged as `operation=pull status=retrying reason=registry-rate-limited` with the retry number, the wait, and the Compose output. The command boundary recognizes the rate-limit error code in the pull output; the update pass decides whether to retry. Every other pull error fails at once.
+
 Image identity checks use Docker’s resolved local image ID. Watchlet does not parse `docker compose pull` text as the source of truth.
 
 An empty pre-pull identity is allowed because the image may not exist locally yet. After a successful pull, an empty post-pull identity is a service failure.

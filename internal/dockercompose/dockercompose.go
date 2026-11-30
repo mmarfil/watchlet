@@ -204,9 +204,16 @@ func (c Client) CurrentService(ctx context.Context) (SelfService, bool, error) {
 	}, true, nil
 }
 
+// ErrRegistryRateLimited marks a pull the registry refused with its
+// `toomanyrequests` rate-limit error, which may succeed when tried again.
+var ErrRegistryRateLimited = errors.New("registry rate limited")
+
 func (c Client) Pull(ctx context.Context, composePath string, service string) error {
 	output, err := c.runner.Run(ctx, "docker", composeArgs(composePath, "pull", service)...)
 	if err != nil {
+		if isRateLimitedOutput(output.Combined()) {
+			err = fmt.Errorf("%w: %w", ErrRegistryRateLimited, err)
+		}
 		return commandError("pull", composePath, service, "", output, err)
 	}
 	return nil
@@ -628,6 +635,12 @@ func commandError(action string, composePath string, service string, image strin
 		Stderr:      output.Stderr,
 		Err:         err,
 	}
+}
+
+// isRateLimitedOutput matches the TOOMANYREQUESTS error code of the OCI
+// distribution spec, which Docker prints in lower case.
+func isRateLimitedOutput(output string) bool {
+	return strings.Contains(strings.ToLower(output), "toomanyrequests")
 }
 
 func isNotFoundOutput(output string) bool {

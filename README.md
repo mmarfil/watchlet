@@ -151,6 +151,8 @@ Watchlet passes each configured Compose file to Docker Compose with that file’
 
 For image identity checks, Watchlet resolves the effective image reference with Docker Compose config output before running `docker image inspect`. It does not parse `docker compose pull` prose to decide whether an update occurred.
 
+If a registry refuses a pull with its `toomanyrequests` rate-limit error, Watchlet waits and tries again up to three times (after 5, 15, and 45 seconds), logging each retry as `status=retrying reason=registry-rate-limited`, before it reports the pull as failed. Other pull errors fail right away.
+
 If one Compose file or service fails, Watchlet logs the failure, continues with the remaining configured Compose files, and reports a failed final summary for that pass.
 
 When a result path is configured, Watchlet atomically replaces that JSON file after each completed pass with its timestamps, status, and summary counts. It remains disabled by default and contains no command diagnostics or credentials. A self-update may stop the old process before it writes the result; the newly started Watchlet records the next completed pass.

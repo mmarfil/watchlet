@@ -667,6 +667,31 @@ func TestCommandFailureCarriesActionAndComposeContext(t *testing.T) {
 	}
 }
 
+func TestPullMarksRegistryRateLimitError(t *testing.T) {
+	stderr := "sonarr Pulling \nsonarr Error error pulling image configuration: download failed after attempts=1: toomanyrequests: retry-after: 975.032µs, allowed: 44000/minute\nError response from daemon: toomanyrequests: retry-after: 975.032µs, allowed: 44000/minute\n"
+	runner := &fakeRunner{responses: []response{{stderr: stderr, err: errors.New("exit status 18")}}}
+
+	err := New(runner).Pull(context.Background(), "/stacks/app.yml", "sonarr")
+
+	if !errors.Is(err, ErrRegistryRateLimited) {
+		t.Fatalf("error = %v, want ErrRegistryRateLimited", err)
+	}
+	var commandErr *CommandError
+	if !errors.As(err, &commandErr) || commandErr.Stderr != stderr {
+		t.Fatalf("error = %#v, want CommandError keeping stderr", err)
+	}
+}
+
+func TestPullDoesNotMarkOtherFailuresAsRateLimited(t *testing.T) {
+	runner := &fakeRunner{responses: []response{{stderr: "Error response from daemon: manifest unknown", err: errors.New("exit status 18")}}}
+
+	err := New(runner).Pull(context.Background(), "/stacks/app.yml", "web")
+
+	if err == nil || errors.Is(err, ErrRegistryRateLimited) {
+		t.Fatalf("error = %v, want a pull error that is not rate limited", err)
+	}
+}
+
 func TestImageIDEmptyOutputIsACommandError(t *testing.T) {
 	runner := &fakeRunner{responses: []response{{stdout: "\n"}}}
 	client := New(runner)

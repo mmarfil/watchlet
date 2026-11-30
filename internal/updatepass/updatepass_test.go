@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -656,6 +657,125 @@ func TestRunContinuesAfterServiceFailures(t *testing.T) {
 	}
 }
 
+func rateLimitedPullError() error {
+	return fmt.Errorf("pull failed: %w", fmt.Errorf("%w: exit status 18", dockercompose.ErrRegistryRateLimited))
+}
+
+func pullRetryRunner(commander *fakeCommander, logs *bytes.Buffer, slept *[]time.Duration) Runner {
+	return Runner{
+		Parser: &fakeParser{files: map[string]composefile.File{
+			"one.yml": {Services: []composefile.Service{{ComposePath: "one.yml", Name: "sonarr", Image: "lscr.io/linuxserver/sonarr:latest"}}},
+		}},
+		Commander:       commander,
+		Logger:          watchlog.New(logs),
+		pullRetryDelays: []time.Duration{time.Second, 2 * time.Second, 4 * time.Second},
+		sleep: func(_ context.Context, delay time.Duration) error {
+			*slept = append(*slept, delay)
+			return nil
+		},
+	}
+}
+
+func TestRunRetriesRateLimitedPullUntilItSucceeds(t *testing.T) {
+	commander := &fakeCommander{
+		imageIDs:   map[string][]string{"one.yml/sonarr": {"sha256:old", "sha256:new"}},
+		pullErrSeq: map[string][]error{"one.yml/sonarr": {rateLimitedPullError()}},
+	}
+	var logs bytes.Buffer
+	var slept []time.Duration
+	runner := pullRetryRunner(commander, &logs, &slept)
+
+	result, err := runner.Run(context.Background(), config.Config{ComposePaths: []string{"one.yml"}, Interval: 24 * time.Hour, Once: true})
+	if err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+	if result.Updated != 1 || result.Failed != 0 {
+		t.Fatalf("result = %#v", result)
+	}
+	assertCalls(t, commander.calls, []string{"image:one.yml/sonarr", "pull:one.yml/sonarr", "pull:one.yml/sonarr", "image:one.yml/sonarr", "recreate:one.yml/sonarr", "remove:one.yml:sha256:old"})
+	if !reflect.DeepEqual(slept, []time.Duration{time.Second}) {
+		t.Fatalf("slept = %v", slept)
+	}
+	for _, want := range []string{"operation=pull compose=one.yml service=sonarr status=retrying reason=registry-rate-limited retry=1/3 retry_in=1s", "operation=pull compose=one.yml service=sonarr status=ok"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Fatalf("logs missing %q:\n%s", want, logs.String())
+		}
+	}
+}
+
+func TestRunFailsRateLimitedPullAfterRetriesRunOut(t *testing.T) {
+	commander := &fakeCommander{
+		imageIDs: map[string][]string{"one.yml/sonarr": {"sha256:old"}},
+		pullErrs: map[string]error{"one.yml/sonarr": rateLimitedPullError()},
+	}
+	var logs bytes.Buffer
+	var slept []time.Duration
+	runner := pullRetryRunner(commander, &logs, &slept)
+
+	result, err := runner.Run(context.Background(), config.Config{ComposePaths: []string{"one.yml"}, Interval: 24 * time.Hour, Once: true})
+	if err == nil {
+		t.Fatal("expected pass error")
+	}
+	if result.Failed != 1 || result.Updated != 0 {
+		t.Fatalf("result = %#v", result)
+	}
+	assertCalls(t, commander.calls, []string{"image:one.yml/sonarr", "pull:one.yml/sonarr", "pull:one.yml/sonarr", "pull:one.yml/sonarr", "pull:one.yml/sonarr"})
+	if !reflect.DeepEqual(slept, []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}) {
+		t.Fatalf("slept = %v", slept)
+	}
+	for _, want := range []string{"retry=3/3 retry_in=4s", "status=failed reason=pull-failed"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Fatalf("logs missing %q:\n%s", want, logs.String())
+		}
+	}
+}
+
+func TestRunDoesNotRetryPullFailureThatIsNotRateLimited(t *testing.T) {
+	commander := &fakeCommander{
+		imageIDs: map[string][]string{"one.yml/sonarr": {"sha256:old"}},
+		pullErrs: map[string]error{"one.yml/sonarr": errors.New("pull failed: manifest unknown")},
+	}
+	var logs bytes.Buffer
+	var slept []time.Duration
+	runner := pullRetryRunner(commander, &logs, &slept)
+
+	result, err := runner.Run(context.Background(), config.Config{ComposePaths: []string{"one.yml"}, Interval: 24 * time.Hour, Once: true})
+	if err == nil {
+		t.Fatal("expected pass error")
+	}
+	if result.Failed != 1 {
+		t.Fatalf("result = %#v", result)
+	}
+	assertCalls(t, commander.calls, []string{"image:one.yml/sonarr", "pull:one.yml/sonarr"})
+	if len(slept) != 0 || strings.Contains(logs.String(), "status=retrying") {
+		t.Fatalf("unexpected retry: slept=%v logs:\n%s", slept, logs.String())
+	}
+}
+
+func TestRunStopsRetryingPullWhenPassIsCancelled(t *testing.T) {
+	commander := &fakeCommander{
+		imageIDs: map[string][]string{"one.yml/sonarr": {"sha256:old"}},
+		pullErrs: map[string]error{"one.yml/sonarr": rateLimitedPullError()},
+	}
+	var logs bytes.Buffer
+	runner := Runner{
+		Parser: &fakeParser{files: map[string]composefile.File{
+			"one.yml": {Services: []composefile.Service{{ComposePath: "one.yml", Name: "sonarr", Image: "lscr.io/linuxserver/sonarr:latest"}}},
+		}},
+		Commander:       commander,
+		Logger:          watchlog.New(&logs),
+		pullRetryDelays: []time.Duration{time.Hour},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	result, err := runner.Run(ctx, config.Config{ComposePaths: []string{"one.yml"}, Interval: 24 * time.Hour, Once: true})
+	if err == nil || result.Failed != 1 {
+		t.Fatalf("result = %#v, err = %v", result, err)
+	}
+	assertCalls(t, commander.calls, []string{"image:one.yml/sonarr", "pull:one.yml/sonarr"})
+}
+
 func TestRunCountsInvalidSelectedServicesAsFailures(t *testing.T) {
 	parser := &fakeParser{files: map[string]composefile.File{
 		"one.yml": {Invalid: []composefile.InvalidService{{ComposePath: "one.yml", Name: "bad", Reason: "selected service must define image or build"}}},
@@ -699,6 +819,7 @@ type fakeCommander struct {
 	imageIDs      map[string][]string
 	imageErrs     map[string]error
 	pullErrs      map[string]error
+	pullErrSeq    map[string][]error
 	recreateErrs  map[string]error
 	cleanupErrs   map[string]error
 	cleanupErrSeq map[string][]error
@@ -726,6 +847,10 @@ func (f *fakeCommander) ImageID(_ context.Context, composePath string, service s
 func (f *fakeCommander) Pull(_ context.Context, composePath string, service string) error {
 	key := composePath + "/" + service
 	f.calls = append(f.calls, "pull:"+key)
+	if errs := f.pullErrSeq[key]; len(errs) > 0 {
+		f.pullErrSeq[key] = errs[1:]
+		return errs[0]
+	}
 	return f.pullErrs[key]
 }
 

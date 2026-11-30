@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"time"
 
 	"watchlet/internal/composefile"
 	"watchlet/internal/config"
@@ -37,7 +38,14 @@ type Runner struct {
 	Parser    Parser
 	Commander Commander
 	Logger    watchlog.Logger
+
+	pullRetryDelays []time.Duration
+	sleep           func(ctx context.Context, delay time.Duration) error
 }
+
+// defaultPullRetryDelays spaces out retries of a pull the registry refused
+// with a rate-limit error, so a brief refusal does not cost a whole pass.
+var defaultPullRetryDelays = []time.Duration{5 * time.Second, 15 * time.Second, 45 * time.Second}
 
 type Result struct {
 	ComposeFiles int
@@ -86,6 +94,12 @@ func (r Runner) Run(ctx context.Context, cfg config.Config) (Result, error) {
 	}
 	if r.Commander == nil {
 		r.Commander = dockercompose.New(nil)
+	}
+	if r.pullRetryDelays == nil {
+		r.pullRetryDelays = defaultPullRetryDelays
+	}
+	if r.sleep == nil {
+		r.sleep = sleepContext
 	}
 
 	result := Result{ComposeFiles: len(cfg.ComposePaths)}
@@ -253,13 +267,41 @@ func (r Runner) pullServices(ctx context.Context, states []serviceState, result 
 			continue
 		}
 		service := states[i].service
-		if err := r.Commander.Pull(ctx, service.ComposePath, service.Name); err != nil {
+		if err := r.pull(ctx, service); err != nil {
 			states[i].failed = true
 			result.Failed++
 			r.Logger.ActionResult("pull", service.ComposePath, service.Name, "failed", "pull-failed", err)
 			continue
 		}
 		r.Logger.ActionResult("pull", service.ComposePath, service.Name, "ok", "", nil)
+	}
+}
+
+// pull retries only registry rate-limit refusals; any other pull error, or a
+// pass cancelled while waiting, returns the latest pull error at once.
+func (r Runner) pull(ctx context.Context, service composefile.Service) error {
+	err := r.Commander.Pull(ctx, service.ComposePath, service.Name)
+	for i, delay := range r.pullRetryDelays {
+		if !errors.Is(err, dockercompose.ErrRegistryRateLimited) {
+			return err
+		}
+		r.Logger.PullRetry(service.ComposePath, service.Name, i+1, len(r.pullRetryDelays), delay.String(), err)
+		if r.sleep(ctx, delay) != nil {
+			return err
+		}
+		err = r.Commander.Pull(ctx, service.ComposePath, service.Name)
+	}
+	return err
+}
+
+func sleepContext(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }
 
